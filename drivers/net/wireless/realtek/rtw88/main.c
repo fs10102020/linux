@@ -40,7 +40,8 @@ module_param_named(support_bf, rtw_bf_support, bool, 0644);
 module_param_named(debug_mask, rtw_debug_mask, uint, 0644);
 
 MODULE_PARM_DESC(disable_lps_deep, "Set Y to disable Deep PS");
-MODULE_PARM_DESC(support_bf, "Set Y to enable beamformee support");
+MODULE_PARM_DESC(support_bf,
+		 "Set Y to enable beamformee support (VHT cap gating applies at probe)");
 MODULE_PARM_DESC(debug_mask, "Debugging mask");
 
 static struct ieee80211_channel rtw_channeltable_2g[] = {
@@ -1638,13 +1639,15 @@ static void rtw_init_vht_cap(struct rtw_dev *rtwdev,
 		       0;
 	if (rtwdev->hal.rf_path_num > 1)
 		vht_cap->cap |= IEEE80211_VHT_CAP_TXSTBC;
-	if (chip->bfer_su_max_num) {
-		vht_cap->cap |= IEEE80211_VHT_CAP_SU_BEAMFORMEE_CAPABLE;
-		vht_cap->cap |= rtwdev->hal.bfee_sts_cap <<
-				IEEE80211_VHT_CAP_BEAMFORMEE_STS_SHIFT;
+	if (rtw_bf_support) {
+		if (chip->bfer_su_max_num) {
+			vht_cap->cap |= IEEE80211_VHT_CAP_SU_BEAMFORMEE_CAPABLE;
+			vht_cap->cap |= rtwdev->hal.bfee_sts_cap <<
+					IEEE80211_VHT_CAP_BEAMFORMEE_STS_SHIFT;
+		}
+		if (chip->bfer_mu_max_num)
+			vht_cap->cap |= IEEE80211_VHT_CAP_MU_BEAMFORMEE_CAPABLE;
 	}
-	if (chip->bfer_mu_max_num)
-		vht_cap->cap |= IEEE80211_VHT_CAP_MU_BEAMFORMEE_CAPABLE;
 
 	if (rtw_chip_has_rx_ldpc(rtwdev))
 		vht_cap->cap |= IEEE80211_VHT_CAP_RXLDPC;

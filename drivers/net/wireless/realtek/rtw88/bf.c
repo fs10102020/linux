@@ -189,6 +189,7 @@ void rtw_bf_del_sounding(struct rtw_dev *rtwdev)
 void rtw_bf_enable_bfee_su(struct rtw_dev *rtwdev, struct rtw_vif *vif,
 			   struct rtw_bfee *bfee)
 {
+	struct rtw_bf_info *bf_info = &rtwdev->bf_info;
 	u8 nc_index = hweight8(rtwdev->hal.antenna_rx) - 1;
 	u8 nr_index = bfee->sound_dim;
 	u8 grouping = 0, codebookinfo = 1, coefficientsize = 3;
@@ -226,6 +227,8 @@ void rtw_bf_enable_bfee_su(struct rtw_dev *rtwdev, struct rtw_vif *vif,
 
 	/* ndp rx standby timer */
 	rtw_write8(rtwdev, REG_SND_PTCL_CTRL + 3, RTW_NDP_RX_STANDBY_TIME);
+
+	bf_info->cur_csi_rpt_rate = DESC_RATE6M;
 }
 EXPORT_SYMBOL(rtw_bf_enable_bfee_su);
 
@@ -407,7 +410,7 @@ void rtw_bf_cfg_csi_rate(struct rtw_dev *rtwdev, u8 rssi, u8 cur_rate,
 	} else {
 		if (cur_rate != DESC_RATE24M) {
 			cur_rrsr &= ~BIT(DESC_RATE54M);
-			csi_cfg |= (DESC_RATE54M & BIT_MASK_CSI_RATE_VAL) <<
+			csi_cfg |= (DESC_RATE24M & BIT_MASK_CSI_RATE_VAL) <<
 				   BIT_SHIFT_CSI_RATE;
 			rtw_write16(rtwdev, REG_RRSR, cur_rrsr);
 			rtw_write32(rtwdev, REG_BBPSF_CTRL, csi_cfg);
