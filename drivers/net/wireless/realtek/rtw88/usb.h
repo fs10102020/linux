@@ -48,6 +48,7 @@
 #define RTW_USB_MAX_TX_HALT_RETRIES	8
 #define RTW_USB_TX_RETRY_DELAY_MS	10
 #define RTW_USB_TX_RETRY_MAX_DELAY_MS	320
+#define RTW_USB_FLUSH_TIMEOUT_MS	200
 
 #define RTW_USB_EP_MAX			4
 
@@ -113,6 +114,9 @@ struct rtw_usb {
 	atomic_t tx_io_err[RTW_USB_EP_MAX];
 	atomic_t tx_halt_cnt[RTW_USB_EP_MAX];
 	atomic_t tx_inflight[RTW_USB_EP_MAX];
+	/* protected by tx_queue[ep].lock */
+	u32 tx_drop_queues[RTW_USB_EP_MAX];
+	bool tx_drop_all[RTW_USB_EP_MAX];
 
 	struct rx_usb_ctrl_block rx_cb[RTW_USB_RXCB_NUM];
 	struct usb_anchor rx_anchor;

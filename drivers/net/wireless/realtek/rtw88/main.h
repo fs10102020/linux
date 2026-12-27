@@ -2052,8 +2052,15 @@ struct rtw_chan_list {
 	u16 addr;
 };
 
+#define RTW_QUEUE_STOP_SCAN	BIT(0)
+#define RTW_QUEUE_STOP_KEY	BIT(1)
+
 struct rtw_hw_scan_info {
+	/* protects scanning_vif and mac80211 queue stop/wake transitions */
+	spinlock_t lock;
 	struct ieee80211_vif *scanning_vif;
+	u32 queue_wake_gen;
+	u8 queue_stop_mask;
 	u8 probe_pg_size;
 	u8 op_pri_ch_idx;
 	u8 op_pri_ch;
@@ -2160,6 +2167,33 @@ struct rtw_dev {
 };
 
 #include "hci.h"
+
+static inline void rtw_stop_queues_reason(struct rtw_dev *rtwdev, u8 reason)
+{
+	struct rtw_hw_scan_info *scan_info = &rtwdev->scan_info;
+	unsigned long flags;
+
+	spin_lock_irqsave(&scan_info->lock, flags);
+	ieee80211_stop_queues(rtwdev->hw);
+	scan_info->queue_stop_mask |= reason;
+	spin_unlock_irqrestore(&scan_info->lock, flags);
+}
+
+static inline void rtw_wake_queues_reason(struct rtw_dev *rtwdev, u8 reason)
+{
+	struct rtw_hw_scan_info *scan_info = &rtwdev->scan_info;
+	unsigned long flags;
+
+	spin_lock_irqsave(&scan_info->lock, flags);
+	if (scan_info->queue_stop_mask) {
+		scan_info->queue_stop_mask &= ~reason;
+		if (!scan_info->queue_stop_mask) {
+			scan_info->queue_wake_gen++;
+			ieee80211_wake_queues(rtwdev->hw);
+		}
+	}
+	spin_unlock_irqrestore(&scan_info->lock, flags);
+}
 
 static inline bool rtw_is_assoc(struct rtw_dev *rtwdev)
 {

@@ -678,9 +678,19 @@ static int rtw_ops_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 				  hw_key_type, hw_key_idx);
 		break;
 	case DISABLE_KEY:
-		rtw_hci_flush_all_queues(rtwdev, false);
-		rtw_mac_flush_all_queues(rtwdev, false);
-		rtw_sec_clear_cam(rtwdev, sec, key->hw_key_idx);
+		if (rtw_hci_type(rtwdev) == RTW_HCI_TYPE_USB) {
+			rtw_stop_queues_reason(rtwdev, RTW_QUEUE_STOP_KEY);
+			rtw_hci_flush_all_queues(rtwdev, false);
+			if (rtw_hci_has_pending_tx(rtwdev))
+				rtw_hci_flush_all_queues(rtwdev, true);
+			rtw_mac_flush_all_queues(rtwdev, false);
+			rtw_sec_clear_cam(rtwdev, sec, key->hw_key_idx);
+			rtw_wake_queues_reason(rtwdev, RTW_QUEUE_STOP_KEY);
+		} else {
+			rtw_hci_flush_all_queues(rtwdev, false);
+			rtw_mac_flush_all_queues(rtwdev, false);
+			rtw_sec_clear_cam(rtwdev, sec, key->hw_key_idx);
+		}
 		break;
 	}
 
