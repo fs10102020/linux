@@ -393,11 +393,26 @@ void rtw_fw_c2h_cmd_isr(struct rtw_dev *rtwdev)
 }
 EXPORT_SYMBOL(rtw_fw_c2h_cmd_isr);
 
+static int rtw_fw_wait_h2c_box(struct rtw_dev *rtwdev, u8 box)
+{
+	u8 box_state;
+
+	if (rtw_hci_type(rtwdev) == RTW_HCI_TYPE_PCIE)
+		return read_poll_timeout_atomic(rtw_read8, box_state,
+						!((box_state >> box) & 0x1),
+						100, 3000, false, rtwdev,
+						REG_HMETFR);
+
+	return read_poll_timeout(rtw_read8, box_state,
+				 !((box_state >> box) & 0x1), 100, 30000,
+				 false, rtwdev, REG_HMETFR);
+}
+
 static void rtw_fw_send_h2c_command_register(struct rtw_dev *rtwdev,
 					     struct rtw_h2c_register *h2c)
 {
 	u32 box_reg, box_ex_reg;
-	u8 box_state, box;
+	u8 box;
 	int ret;
 
 	rtw_dbg(rtwdev, RTW_DBG_FW, "send H2C content %08x %08x\n", h2c->w0,
@@ -428,9 +443,7 @@ static void rtw_fw_send_h2c_command_register(struct rtw_dev *rtwdev,
 		return;
 	}
 
-	ret = read_poll_timeout_atomic(rtw_read8, box_state,
-				       !((box_state >> box) & 0x1), 100, 3000,
-				       false, rtwdev, REG_HMETFR);
+	ret = rtw_fw_wait_h2c_box(rtwdev, box);
 
 	if (ret) {
 		rtw_err(rtwdev, "failed to send h2c command\n");
@@ -450,7 +463,6 @@ static void rtw_fw_send_h2c_command(struct rtw_dev *rtwdev,
 {
 	struct rtw_h2c_cmd *h2c_cmd = (struct rtw_h2c_cmd *)h2c;
 	u8 box;
-	u8 box_state;
 	u32 box_reg, box_ex_reg;
 	int ret;
 
@@ -484,9 +496,7 @@ static void rtw_fw_send_h2c_command(struct rtw_dev *rtwdev,
 		return;
 	}
 
-	ret = read_poll_timeout_atomic(rtw_read8, box_state,
-				       !((box_state >> box) & 0x1), 100, 3000,
-				       false, rtwdev, REG_HMETFR);
+	ret = rtw_fw_wait_h2c_box(rtwdev, box);
 
 	if (ret) {
 		rtw_err(rtwdev, "failed to send h2c command\n");
