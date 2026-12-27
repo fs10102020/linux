@@ -579,7 +579,8 @@ void rtw_tx(struct rtw_dev *rtwdev,
 	rtw_tx_pkt_info_update(rtwdev, &pkt_info, control->sta, skb);
 	ret = rtw_hci_tx_write(rtwdev, &pkt_info, skb);
 	if (ret) {
-		rtw_err(rtwdev, "failed to write TX skb to HCI\n");
+		if (ret != -ENODEV)
+			rtw_err(rtwdev, "failed to write TX skb to HCI\n");
 		goto out;
 	}
 
@@ -636,7 +637,8 @@ static int rtw_txq_push_skb(struct rtw_dev *rtwdev,
 	rtw_tx_pkt_info_update(rtwdev, &pkt_info, txq->sta, skb);
 	ret = rtw_hci_tx_write(rtwdev, &pkt_info, skb);
 	if (ret) {
-		rtw_err(rtwdev, "failed to write TX skb to HCI\n");
+		if (ret != -ENODEV)
+			rtw_err(rtwdev, "failed to write TX skb to HCI\n");
 		ieee80211_free_txskb(rtwdev->hw, skb);
 		return ret;
 	}
@@ -661,7 +663,9 @@ static void rtw_txq_push(struct rtw_dev *rtwdev,
 
 		ret = rtw_txq_push_skb(rtwdev, rtwtxq, skb);
 		if (ret) {
-			rtw_err(rtwdev, "failed to pusk skb, ret %d\n", ret);
+			if (ret != -ENODEV)
+				rtw_err(rtwdev, "failed to pusk skb, ret %d\n",
+					ret);
 			break;
 		}
 	}

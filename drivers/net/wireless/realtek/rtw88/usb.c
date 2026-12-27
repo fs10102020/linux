@@ -25,6 +25,7 @@ MODULE_PARM_DESC(switch_usb_mode,
 struct rtw_usb_txcb {
 	struct rtw_dev *rtwdev;
 	struct sk_buff_head tx_ack_queue;
+	int ep;
 };
 
 static void rtw_usb_fill_tx_checksum(struct rtw_usb *rtwusb,
@@ -351,11 +352,282 @@ static int rtw_usb_parse(struct rtw_dev *rtwdev,
 	return 0;
 }
 
+static void rtw_usb_tx_purge_skb(struct rtw_dev *rtwdev, struct sk_buff *skb)
+{
+	struct rtw_usb_tx_data *tx_data = rtw_usb_get_tx_data(skb);
+
+	skb_pull(skb, rtwdev->chip->tx_pkt_desc_sz);
+	if (tx_data->drv_frame)
+		dev_consume_skb_any(skb);
+	else
+		ieee80211_free_txskb(rtwdev->hw, skb);
+}
+
+static void rtw_usb_tx_purge_queue(struct rtw_dev *rtwdev,
+				   struct sk_buff_head *queue)
+{
+	struct sk_buff *skb;
+
+	while ((skb = skb_dequeue(queue)))
+		rtw_usb_tx_purge_skb(rtwdev, skb);
+}
+
+static void rtw_usb_tx_kick_off(struct rtw_dev *rtwdev);
+
+static int qsel_to_ep(struct rtw_usb *rtwusb, unsigned int qsel)
+{
+	if (qsel >= ARRAY_SIZE(rtwusb->qsel_to_ep))
+		return -EINVAL;
+
+	return rtwusb->qsel_to_ep[qsel];
+}
+
+static bool rtw_usb_tx_stopped(struct rtw_usb *rtwusb)
+{
+	return test_bit(RTW_USB_FLAG_STOPPED, &rtwusb->flags) ||
+	       test_bit(RTW_USB_FLAG_TX_STOPPING, &rtwusb->flags);
+}
+
+static bool rtw_usb_tx_ep_paused(struct rtw_usb *rtwusb, int ep)
+{
+	return test_bit(ep, rtwusb->tx_halt_mask) ||
+	       test_bit_acquire(ep, rtwusb->tx_pause_mask);
+}
+
+static bool rtw_usb_ep_has_ctrl_tx(struct rtw_usb *rtwusb, int ep)
+{
+	return ep == qsel_to_ep(rtwusb, TX_DESC_QSEL_H2C) ||
+	       ep == qsel_to_ep(rtwusb, TX_DESC_QSEL_BEACON);
+}
+
+static void rtw_usb_arm_tx_recovery_locked(struct rtw_usb *rtwusb,
+					   unsigned long deadline)
+{
+	unsigned long now = jiffies;
+	unsigned long delay;
+
+	lockdep_assert_held(&rtwusb->tx_recovery_lock);
+
+	if (test_bit(RTW_USB_FLAG_STOPPED, &rtwusb->flags) ||
+	    test_bit(RTW_USB_FLAG_TX_STOPPING, &rtwusb->flags))
+		return;
+
+	if (!rtwusb->tx_recovery_armed ||
+	    time_before(deadline, rtwusb->tx_recovery_at)) {
+		delay = time_after(deadline, now) ? deadline - now : 0;
+		rtwusb->tx_recovery_at = deadline;
+		rtwusb->tx_recovery_armed = true;
+		mod_delayed_work(system_percpu_wq, &rtwusb->tx_recovery_work,
+				 delay);
+	}
+}
+
+static void rtw_usb_schedule_tx_recovery(struct rtw_usb *rtwusb, int ep)
+{
+	struct rtw_dev *rtwdev = rtwusb->rtwdev;
+	unsigned long flags, delay, deadline;
+	unsigned int delay_ms;
+	int cnt;
+
+	if (test_bit(RTW_USB_FLAG_STOPPED, &rtwusb->flags))
+		return;
+
+	spin_lock_irqsave(&rtwusb->tx_recovery_lock, flags);
+	if (test_bit(RTW_USB_FLAG_STOPPED, &rtwusb->flags) ||
+	    test_bit(ep, rtwusb->tx_halt_mask)) {
+		spin_unlock_irqrestore(&rtwusb->tx_recovery_lock, flags);
+		return;
+	}
+
+	cnt = atomic_inc_return(&rtwusb->tx_halt_cnt[ep]);
+	if (cnt > RTW_USB_MAX_TX_HALT_RETRIES) {
+		delay = 0;
+	} else {
+		delay_ms = RTW_USB_TX_RETRY_DELAY_MS <<
+			   min_t(unsigned int, cnt - 1, 5);
+		delay_ms = min_t(unsigned int, delay_ms,
+				 RTW_USB_TX_RETRY_MAX_DELAY_MS);
+		delay = msecs_to_jiffies(delay_ms);
+	}
+
+	deadline = jiffies + delay;
+	rtwusb->tx_retry_at[ep] = deadline;
+	set_bit(ep, rtwusb->tx_halt_mask);
+	rtw_usb_arm_tx_recovery_locked(rtwusb, deadline);
+	spin_unlock_irqrestore(&rtwusb->tx_recovery_lock, flags);
+
+	if (cnt > RTW_USB_MAX_TX_HALT_RETRIES)
+		dev_err_ratelimited(rtwdev->dev,
+				    "too many consecutive TX halts on ep %u (%d), purging queue\n",
+				    rtwusb->out_ep[ep], cnt);
+}
+
+static void rtw_usb_rearm_tx_recovery(struct rtw_usb *rtwusb)
+{
+	unsigned long flags, earliest = 0;
+	bool have_pending = false;
+	int ep;
+
+	if (test_bit(RTW_USB_FLAG_STOPPED, &rtwusb->flags) ||
+	    test_bit(RTW_USB_FLAG_TX_STOPPING, &rtwusb->flags))
+		return;
+
+	spin_lock_irqsave(&rtwusb->tx_recovery_lock, flags);
+	for_each_set_bit(ep, rtwusb->tx_halt_mask, RTW_USB_EP_MAX) {
+		if (!have_pending ||
+		    time_before(rtwusb->tx_retry_at[ep], earliest)) {
+			earliest = rtwusb->tx_retry_at[ep];
+			have_pending = true;
+		}
+	}
+	if (have_pending)
+		rtw_usb_arm_tx_recovery_locked(rtwusb, earliest);
+	spin_unlock_irqrestore(&rtwusb->tx_recovery_lock, flags);
+}
+
+static int rtw_usb_tx_clear_halt_ep_locked(struct rtw_usb *rtwusb, int ep,
+					   bool purge)
+{
+	struct rtw_dev *rtwdev = rtwusb->rtwdev;
+	bool ctrl_ep = rtw_usb_ep_has_ctrl_tx(rtwusb, ep);
+	int ret;
+
+	lockdep_assert_held(&rtwusb->tx_ep_mutex);
+
+	/* Drain any in-flight tx_work before poisoning the anchor */
+	flush_delayed_work(&rtwusb->tx_work);
+	if (test_bit(RTW_USB_FLAG_STOPPED, &rtwusb->flags))
+		return -ENODEV;
+
+	usb_poison_anchored_urbs(&rtwusb->tx_anchor[ep]);
+	if (ctrl_ep)
+		usb_poison_anchored_urbs(&rtwusb->ctrl_tx_anchor);
+
+	if (purge)
+		rtw_usb_tx_purge_queue(rtwdev, &rtwusb->tx_queue[ep]);
+
+	ret = usb_clear_halt(rtwusb->udev,
+			     usb_sndbulkpipe(rtwusb->udev, rtwusb->out_ep[ep]));
+	if (ret == -ENODEV || ret == -ESHUTDOWN) {
+		set_bit(RTW_USB_FLAG_STOPPED, &rtwusb->flags);
+		return ret;
+	}
+
+	if (test_bit(RTW_USB_FLAG_STOPPED, &rtwusb->flags))
+		return -ENODEV;
+
+	usb_unpoison_anchored_urbs(&rtwusb->tx_anchor[ep]);
+	if (ctrl_ep)
+		usb_unpoison_anchored_urbs(&rtwusb->ctrl_tx_anchor);
+
+	if (ret)
+		dev_warn_ratelimited(rtwdev->dev,
+				     "failed to clear TX ep %u halt: %d\n",
+				     rtwusb->out_ep[ep], ret);
+
+	return ret;
+}
+
+static void rtw_usb_tx_recovery_work(struct work_struct *work)
+{
+	struct rtw_usb *rtwusb = container_of(work, struct rtw_usb,
+					      tx_recovery_work.work);
+	struct rtw_dev *rtwdev = rtwusb->rtwdev;
+	unsigned long flags, now;
+	bool kicked = false;
+	int ep, ret;
+
+	spin_lock_irqsave(&rtwusb->tx_recovery_lock, flags);
+	rtwusb->tx_recovery_armed = false;
+	spin_unlock_irqrestore(&rtwusb->tx_recovery_lock, flags);
+
+	mutex_lock(&rtwusb->tx_ep_mutex);
+
+	if (test_bit(RTW_USB_FLAG_STOPPED, &rtwusb->flags))
+		goto out_unlock;
+
+	now = jiffies;
+
+	for (ep = 0; ep < RTW_USB_EP_MAX; ep++) {
+		unsigned long retry_at;
+		bool exhausted;
+
+		if (test_bit(RTW_USB_FLAG_STOPPED, &rtwusb->flags))
+			break;
+
+		spin_lock_irqsave(&rtwusb->tx_recovery_lock, flags);
+		if (!test_bit(ep, rtwusb->tx_halt_mask)) {
+			spin_unlock_irqrestore(&rtwusb->tx_recovery_lock,
+					       flags);
+			continue;
+		}
+		retry_at = rtwusb->tx_retry_at[ep];
+		spin_unlock_irqrestore(&rtwusb->tx_recovery_lock, flags);
+
+		if (time_before(now, retry_at))
+			continue;
+
+		if (!rtwusb->out_ep[ep]) {
+			spin_lock_irqsave(&rtwusb->tx_recovery_lock, flags);
+			clear_bit(ep, rtwusb->tx_halt_mask);
+			spin_unlock_irqrestore(&rtwusb->tx_recovery_lock,
+					       flags);
+			continue;
+		}
+
+		exhausted = atomic_read(&rtwusb->tx_halt_cnt[ep]) >
+			    RTW_USB_MAX_TX_HALT_RETRIES;
+
+		ret = rtw_usb_tx_clear_halt_ep_locked(rtwusb, ep, exhausted);
+		now = jiffies;
+		if (test_bit(RTW_USB_FLAG_STOPPED, &rtwusb->flags))
+			break;
+
+		if (ret) {
+			unsigned int delay_ms;
+			int cnt;
+
+			spin_lock_irqsave(&rtwusb->tx_recovery_lock, flags);
+			cnt = atomic_read(&rtwusb->tx_halt_cnt[ep]);
+			if (cnt <= RTW_USB_MAX_TX_HALT_RETRIES)
+				cnt = atomic_inc_return(&rtwusb->tx_halt_cnt[ep]);
+			delay_ms = RTW_USB_TX_RETRY_DELAY_MS <<
+				   min_t(unsigned int, max(cnt - 1, 0), 5);
+			delay_ms = min_t(unsigned int, delay_ms,
+					 RTW_USB_TX_RETRY_MAX_DELAY_MS);
+			rtwusb->tx_retry_at[ep] = now +
+						  msecs_to_jiffies(delay_ms);
+			spin_unlock_irqrestore(&rtwusb->tx_recovery_lock,
+					       flags);
+			continue;
+		}
+
+		atomic_set(&rtwusb->tx_io_err[ep], 0);
+		if (exhausted)
+			atomic_set(&rtwusb->tx_halt_cnt[ep], 0);
+		spin_lock_irqsave(&rtwusb->tx_recovery_lock, flags);
+		clear_bit(ep, rtwusb->tx_halt_mask);
+		spin_unlock_irqrestore(&rtwusb->tx_recovery_lock, flags);
+		kicked = true;
+	}
+
+out_unlock:
+	mutex_unlock(&rtwusb->tx_ep_mutex);
+
+	rtw_usb_rearm_tx_recovery(rtwusb);
+
+	if (kicked && !test_bit(RTW_USB_FLAG_STOPPED, &rtwusb->flags))
+		rtw_usb_tx_kick_off(rtwdev);
+}
+
 static void rtw_usb_write_port_tx_complete(struct urb *urb)
 {
 	struct rtw_usb_txcb *txcb = urb->context;
 	struct rtw_dev *rtwdev = txcb->rtwdev;
+	struct rtw_usb *rtwusb = rtw_get_usb_priv(rtwdev);
 	struct ieee80211_hw *hw = rtwdev->hw;
+	int status = urb->status;
+	int ep = txcb->ep;
 
 	while (true) {
 		struct sk_buff *skb = skb_dequeue(&txcb->tx_ack_queue);
@@ -375,35 +647,71 @@ static void rtw_usb_write_port_tx_complete(struct urb *urb)
 			continue;
 		}
 
-		/* enqueue to wait for tx report */
+		/* enqueue to wait for tx report only when URB succeeded */
 		if (info->flags & IEEE80211_TX_CTL_REQ_TX_STATUS) {
-			rtw_tx_report_enqueue(rtwdev, skb, tx_data->sn);
+			if (status == 0) {
+				rtw_tx_report_enqueue(rtwdev, skb, tx_data->sn);
+				continue;
+			}
+			ieee80211_tx_info_clear_status(info);
+			ieee80211_tx_status_irqsafe(hw, skb);
 			continue;
 		}
 
-		/* always ACK for others, then they won't be marked as drop */
 		ieee80211_tx_info_clear_status(info);
-		if (info->flags & IEEE80211_TX_CTL_NO_ACK)
-			info->flags |= IEEE80211_TX_STAT_NOACK_TRANSMITTED;
-		else
-			info->flags |= IEEE80211_TX_STAT_ACK;
+		if (status == 0) {
+			if (info->flags & IEEE80211_TX_CTL_NO_ACK)
+				info->flags |= IEEE80211_TX_STAT_NOACK_TRANSMITTED;
+			else
+				info->flags |= IEEE80211_TX_STAT_ACK;
+		}
 
 		ieee80211_tx_status_irqsafe(hw, skb);
+	}
+
+	atomic_dec(&rtwusb->tx_inflight[ep]);
+
+	if (status == 0) {
+		atomic_set(&rtwusb->tx_io_err[ep], 0);
+		atomic_set(&rtwusb->tx_halt_cnt[ep], 0);
+	} else {
+		switch (status) {
+		case -ENOENT:
+		case -ECONNRESET:
+		case -ESHUTDOWN:
+		case -ENODEV:
+			break;
+		case -EPIPE:
+		case -EILSEQ:
+			dev_err_ratelimited(rtwdev->dev,
+					    "tx urb halted/error on ep %u: %d\n",
+					    rtwusb->out_ep[ep], status);
+			rtw_usb_schedule_tx_recovery(rtwusb, ep);
+			break;
+		case -EPROTO:
+		case -ETIME:
+			dev_err_ratelimited(rtwdev->dev,
+					    "tx urb failed on ep %u: %d\n",
+					    rtwusb->out_ep[ep], status);
+			if (!test_bit(RTW_USB_FLAG_STOPPED, &rtwusb->flags) &&
+			    atomic_inc_return(&rtwusb->tx_io_err[ep]) >=
+			    RTW_USB_MAX_TX_IO_ERR)
+				rtw_usb_schedule_tx_recovery(rtwusb, ep);
+			break;
+		default:
+			dev_err_ratelimited(rtwdev->dev,
+					    "tx urb error on ep %u: %d\n",
+					    rtwusb->out_ep[ep], status);
+			break;
+		}
 	}
 
 	kfree(txcb);
 }
 
-static int qsel_to_ep(struct rtw_usb *rtwusb, unsigned int qsel)
-{
-	if (qsel >= ARRAY_SIZE(rtwusb->qsel_to_ep))
-		return -EINVAL;
-
-	return rtwusb->qsel_to_ep[qsel];
-}
-
 static int rtw_usb_write_port(struct rtw_dev *rtwdev, u8 qsel, struct sk_buff *skb,
-			      usb_complete_t cb, void *context)
+			      usb_complete_t cb, void *context,
+			      struct usb_anchor *anchor)
 {
 	struct rtw_usb *rtwusb = rtw_get_usb_priv(rtwdev);
 	struct usb_device *usbd = rtwusb->udev;
@@ -422,7 +730,11 @@ static int rtw_usb_write_port(struct rtw_dev *rtwdev, u8 qsel, struct sk_buff *s
 
 	usb_fill_bulk_urb(urb, usbd, pipe, skb->data, skb->len, cb, context);
 	urb->transfer_flags |= URB_ZERO_PACKET;
+	if (anchor)
+		usb_anchor_urb(urb, anchor);
 	ret = usb_submit_urb(urb, GFP_ATOMIC);
+	if (ret && anchor)
+		usb_unanchor_urb(urb);
 
 	usb_free_urb(urb);
 
@@ -434,6 +746,41 @@ static void rtw_usb_write_port_sync_complete(struct urb *urb)
 	complete(urb->context);
 }
 
+static int rtw_usb_ctrl_prepare_ep_locked(struct rtw_usb *rtwusb, int ep,
+					  bool *kick_tx)
+{
+	unsigned long flags;
+	bool halted;
+	int ret;
+
+	lockdep_assert_held(&rtwusb->tx_ep_mutex);
+
+	if (test_bit(RTW_USB_FLAG_STOPPED, &rtwusb->flags))
+		return -ENODEV;
+
+	if (ep < 0 || ep >= RTW_USB_EP_MAX || !rtwusb->out_ep[ep])
+		return 0;
+
+	spin_lock_irqsave(&rtwusb->tx_recovery_lock, flags);
+	halted = test_bit(ep, rtwusb->tx_halt_mask);
+	spin_unlock_irqrestore(&rtwusb->tx_recovery_lock, flags);
+
+	if (!halted)
+		return 0;
+
+	ret = rtw_usb_tx_clear_halt_ep_locked(rtwusb, ep, false);
+	if (ret)
+		return ret;
+
+	atomic_set(&rtwusb->tx_io_err[ep], 0);
+	spin_lock_irqsave(&rtwusb->tx_recovery_lock, flags);
+	clear_bit(ep, rtwusb->tx_halt_mask);
+	spin_unlock_irqrestore(&rtwusb->tx_recovery_lock, flags);
+	*kick_tx = true;
+
+	return 0;
+}
+
 static int rtw_usb_write_port_sync(struct rtw_dev *rtwdev, u8 qsel,
 				   struct sk_buff *skb)
 {
@@ -441,12 +788,16 @@ static int rtw_usb_write_port_sync(struct rtw_dev *rtwdev, u8 qsel,
 	struct usb_device *usbd = rtwusb->udev;
 	int ep = qsel_to_ep(rtwusb, qsel);
 	DECLARE_COMPLETION_ONSTACK(done);
+	bool kick_tx = false;
 	unsigned int pipe;
 	struct urb *urb;
 	int ret;
 
 	if (ep < 0)
 		return ep;
+
+	if (test_bit(RTW_USB_FLAG_STOPPED, &rtwusb->flags))
+		return -ENODEV;
 
 	pipe = usb_sndbulkpipe(usbd, rtwusb->out_ep[ep]);
 	urb = usb_alloc_urb(0, GFP_KERNEL);
@@ -456,12 +807,30 @@ static int rtw_usb_write_port_sync(struct rtw_dev *rtwdev, u8 qsel,
 	usb_fill_bulk_urb(urb, usbd, pipe, skb->data, skb->len,
 			  rtw_usb_write_port_sync_complete, &done);
 	urb->transfer_flags |= URB_ZERO_PACKET;
+
+	mutex_lock(&rtwusb->tx_ep_mutex);
+	ret = rtw_usb_ctrl_prepare_ep_locked(rtwusb, ep, &kick_tx);
+	if (ret) {
+		mutex_unlock(&rtwusb->tx_ep_mutex);
+		goto out;
+	}
+
+	usb_anchor_urb(urb, &rtwusb->ctrl_tx_anchor);
 	ret = usb_submit_urb(urb, GFP_KERNEL);
+	if (ret)
+		usb_unanchor_urb(urb);
+	mutex_unlock(&rtwusb->tx_ep_mutex);
+	if (kick_tx && !test_bit(RTW_USB_FLAG_STOPPED, &rtwusb->flags))
+		rtw_usb_tx_kick_off(rtwdev);
 	if (ret)
 		goto out;
 
 	if (wait_for_completion_timeout(&done, secs_to_jiffies(5))) {
 		ret = urb->status;
+		if (ret == 0) {
+			atomic_set(&rtwusb->tx_io_err[ep], 0);
+			atomic_set(&rtwusb->tx_halt_cnt[ep], 0);
+		}
 	} else {
 		/* timed out; usb_kill_urb() waits for the completion handler */
 		usb_kill_urb(urb);
@@ -474,7 +843,8 @@ out:
 	return ret;
 }
 
-static bool rtw_usb_tx_agg_skb(struct rtw_usb *rtwusb, struct sk_buff_head *list)
+static int rtw_usb_tx_agg_skb(struct rtw_usb *rtwusb,
+			      struct sk_buff_head *list, int ep)
 {
 	struct rtw_dev *rtwdev = rtwusb->rtwdev;
 	struct rtw_tx_desc *tx_desc;
@@ -487,23 +857,29 @@ static bool rtw_usb_tx_agg_skb(struct rtw_usb *rtwusb, struct sk_buff_head *list
 	int ret;
 
 	if (skb_queue_empty(list))
-		return false;
+		return 0;
 
-	txcb = kmalloc_obj(*txcb, GFP_ATOMIC);
+	txcb = kmalloc_obj(*txcb, GFP_KERNEL);
 	if (!txcb)
-		return false;
+		return -ENOMEM;
 
 	txcb->rtwdev = rtwdev;
+	txcb->ep = ep;
 	skb_queue_head_init(&txcb->tx_ack_queue);
 
 	skb_iter = skb_dequeue(list);
+	if (!skb_iter) {
+		kfree(txcb);
+		return 0;
+	}
 
 	if (skb_queue_empty(list)) {
 		skb_head = skb_iter;
 		goto queue;
 	}
 
-	skb_head = dev_alloc_skb(RTW_USB_MAX_XMITBUF_SZ);
+	skb_head = alloc_skb(RTW_USB_MAX_XMITBUF_SZ,
+			     GFP_NOIO | __GFP_NORETRY);
 	if (!skb_head) {
 		skb_head = skb_iter;
 		goto queue;
@@ -515,7 +891,7 @@ static bool rtw_usb_tx_agg_skb(struct rtw_usb *rtwusb, struct sk_buff_head *list
 	while (skb_iter) {
 		unsigned long flags;
 
-		skb_put(skb_head, align_next);
+		skb_put_zero(skb_head, align_next);
 		skb_put_data(skb_head, skb_iter->data, skb_iter->len);
 
 		align_next = ALIGN(skb_iter->len, 8) - skb_iter->len;
@@ -529,7 +905,7 @@ static bool rtw_usb_tx_agg_skb(struct rtw_usb *rtwusb, struct sk_buff_head *list
 		skb_iter = skb_peek(list);
 
 		if (skb_iter &&
-		    skb_iter->len + skb_head->len <= RTW_USB_MAX_XMITBUF_SZ &&
+		    skb_iter->len + skb_head->len + align_next <= RTW_USB_MAX_XMITBUF_SZ &&
 		    agg_num < rtwdev->chip->usb_tx_agg_desc_num)
 			__skb_unlink(skb_iter, list);
 		else
@@ -545,30 +921,89 @@ queue:
 	tx_desc = (struct rtw_tx_desc *)skb_head->data;
 	qsel = le32_get_bits(tx_desc->w1, RTW_TX_DESC_W1_QSEL);
 
+	atomic_inc(&rtwusb->tx_inflight[ep]);
 	ret = rtw_usb_write_port(rtwdev, qsel, skb_head,
-				 rtw_usb_write_port_tx_complete, txcb);
+				 rtw_usb_write_port_tx_complete, txcb,
+				 &rtwusb->tx_anchor[ep]);
 	if (ret) {
-		ieee80211_purge_tx_queue(rtwdev->hw, &txcb->tx_ack_queue);
+		atomic_dec(&rtwusb->tx_inflight[ep]);
+		rtw_usb_tx_purge_queue(rtwdev, &txcb->tx_ack_queue);
 		kfree(txcb);
-		return false;
+		if (ret != -ENODEV && ret != -ESHUTDOWN &&
+		    ret != -EPERM && ret != -ENOENT &&
+		    ret != -ENOEXEC && ret != -EMSGSIZE &&
+		    ret != -ENOMEM && ret != -EAGAIN &&
+		    !test_bit(RTW_USB_FLAG_STOPPED, &rtwusb->flags)) {
+			dev_err_ratelimited(rtwdev->dev,
+					    "tx urb submit error on ep %u: %d\n",
+					    rtwusb->out_ep[ep], ret);
+			if (ret == -EINVAL ||
+			    atomic_inc_return(&rtwusb->tx_io_err[ep]) >=
+			    RTW_USB_MAX_TX_IO_ERR)
+				rtw_usb_schedule_tx_recovery(rtwusb, ep);
+		}
+		return ret;
 	}
 
-	return true;
+	return 1;
 }
 
 static void rtw_usb_tx_handler(struct work_struct *work)
 {
-	struct rtw_usb *rtwusb = container_of(work, struct rtw_usb, tx_work);
+	struct rtw_usb *rtwusb = container_of(work, struct rtw_usb,
+					      tx_work.work);
+	bool retry_later = false;
+	bool more = false;
 	int i, limit;
 
+	if (rtw_usb_tx_stopped(rtwusb))
+		return;
+
 	for (i = ARRAY_SIZE(rtwusb->tx_queue) - 1; i >= 0; i--) {
+		if (rtw_usb_tx_stopped(rtwusb))
+			return;
+
+		if (rtw_usb_tx_ep_paused(rtwusb, i))
+			continue;
+
 		for (limit = 0; limit < 200; limit++) {
 			struct sk_buff_head *list = &rtwusb->tx_queue[i];
+			int ret;
 
-			if (!rtw_usb_tx_agg_skb(rtwusb, list))
+			if (rtw_usb_tx_stopped(rtwusb))
+				return;
+
+			if (rtw_usb_tx_ep_paused(rtwusb, i))
 				break;
+
+			ret = rtw_usb_tx_agg_skb(rtwusb, list, i);
+			if (ret == 0)
+				break;
+			if (ret < 0) {
+				if (ret == -ENODEV || ret == -ESHUTDOWN)
+					return;
+				if (ret != -EPERM && ret != -ENOEXEC &&
+				    ret != -EMSGSIZE &&
+				    !rtw_usb_tx_ep_paused(rtwusb, i) &&
+				    !skb_queue_empty(list))
+					retry_later = true;
+				break;
+			}
 		}
+
+		if (limit == 200 && !skb_queue_empty(&rtwusb->tx_queue[i]) &&
+		    !rtw_usb_tx_ep_paused(rtwusb, i))
+			more = true;
 	}
+
+	if (rtw_usb_tx_stopped(rtwusb))
+		return;
+
+	if (more)
+		mod_delayed_work(rtwusb->txwq, &rtwusb->tx_work, 0);
+	else if (retry_later)
+		queue_delayed_work(rtwusb->txwq, &rtwusb->tx_work,
+				   msecs_to_jiffies(RTW_USB_TX_RETRY_DELAY_MS));
 }
 
 static void rtw_usb_tx_queue_purge(struct rtw_usb *rtwusb)
@@ -577,12 +1012,41 @@ static void rtw_usb_tx_queue_purge(struct rtw_usb *rtwusb)
 	int i;
 
 	for (i = 0; i < ARRAY_SIZE(rtwusb->tx_queue); i++)
-		ieee80211_purge_tx_queue(rtwdev->hw, &rtwusb->tx_queue[i]);
+		rtw_usb_tx_purge_queue(rtwdev, &rtwusb->tx_queue[i]);
 }
+
+struct rtw_usb_ctrl_tx_data {
+	struct rtw_usb *rtwusb;
+	int ep;
+};
 
 static void rtw_usb_write_port_complete(struct urb *urb)
 {
 	struct sk_buff *skb = urb->context;
+	struct rtw_usb_ctrl_tx_data *cb = (void *)skb->cb;
+	struct rtw_usb *rtwusb = cb->rtwusb;
+	int status = urb->status;
+	int ep = cb->ep;
+
+	if (status == 0) {
+		if (rtwusb && ep >= 0 && ep < RTW_USB_EP_MAX) {
+			atomic_set(&rtwusb->tx_io_err[ep], 0);
+			atomic_set(&rtwusb->tx_halt_cnt[ep], 0);
+		}
+	} else if (status != -ENOENT && status != -ECONNRESET &&
+		   status != -ESHUTDOWN && status != -ENODEV) {
+		dev_err_ratelimited(&urb->dev->dev,
+				    "ctrl tx urb error on ep %u: %d\n",
+				    usb_pipeendpoint(urb->pipe), status);
+		if (rtwusb && ep >= 0 && ep < RTW_USB_EP_MAX &&
+		    !test_bit(RTW_USB_FLAG_STOPPED, &rtwusb->flags)) {
+			if (status == -EPIPE || status == -EILSEQ ||
+			    ((status == -EPROTO || status == -ETIME) &&
+			     atomic_inc_return(&rtwusb->tx_io_err[ep]) >=
+			     RTW_USB_MAX_TX_IO_ERR))
+				rtw_usb_schedule_tx_recovery(rtwusb, ep);
+		}
+	}
 
 	dev_kfree_skb_any(skb);
 }
@@ -591,11 +1055,18 @@ static int rtw_usb_write_data(struct rtw_dev *rtwdev,
 			      struct rtw_tx_pkt_info *pkt_info,
 			      u8 *buf, bool sync)
 {
+	struct rtw_usb *rtwusb = rtw_get_usb_priv(rtwdev);
 	const struct rtw_chip_info *chip = rtwdev->chip;
+	struct rtw_usb_ctrl_tx_data *cb;
 	struct sk_buff *skb;
 	unsigned int size;
 	u8 qsel;
 	int ret;
+
+	BUILD_BUG_ON(sizeof(*cb) > sizeof(skb->cb));
+
+	if (test_bit(RTW_USB_FLAG_STOPPED, &rtwusb->flags))
+		return -ENODEV;
 
 	size = pkt_info->tx_pkt_size;
 	qsel = pkt_info->qsel;
@@ -611,13 +1082,46 @@ static int rtw_usb_write_data(struct rtw_dev *rtwdev,
 	rtw_tx_fill_tx_desc(rtwdev, pkt_info, skb);
 	rtw_tx_fill_txdesc_checksum(rtwdev, pkt_info, skb->data);
 
-	if (sync)
+	cb = (void *)skb->cb;
+	cb->rtwusb = rtwusb;
+	cb->ep = qsel_to_ep(rtwusb, qsel);
+
+	if (sync) {
 		ret = rtw_usb_write_port_sync(rtwdev, qsel, skb);
-	else
-		ret = rtw_usb_write_port(rtwdev, qsel, skb,
-					 rtw_usb_write_port_complete, skb);
-	if (unlikely(ret))
-		rtw_err(rtwdev, "failed to do USB write, ret=%d\n", ret);
+	} else {
+		bool kick_tx = false;
+
+		mutex_lock(&rtwusb->tx_ep_mutex);
+		ret = rtw_usb_ctrl_prepare_ep_locked(rtwusb, cb->ep, &kick_tx);
+		if (!ret)
+			ret = rtw_usb_write_port(rtwdev, qsel, skb,
+						 rtw_usb_write_port_complete,
+						 skb, &rtwusb->ctrl_tx_anchor);
+		mutex_unlock(&rtwusb->tx_ep_mutex);
+		if (kick_tx && !test_bit(RTW_USB_FLAG_STOPPED, &rtwusb->flags))
+			rtw_usb_tx_kick_off(rtwdev);
+	}
+	if (unlikely(ret)) {
+		if (ret != -ENODEV &&
+		    !test_bit(RTW_USB_FLAG_STOPPED, &rtwusb->flags))
+			rtw_err(rtwdev, "failed to do USB write, ret=%d\n", ret);
+		if (cb->ep >= 0 && cb->ep < RTW_USB_EP_MAX &&
+		    !test_bit(RTW_USB_FLAG_STOPPED, &rtwusb->flags)) {
+			bool need_recovery =
+				ret == -EPIPE || ret == -EPROTO ||
+				ret == -EILSEQ || ret == -ETIME ||
+				ret == -ETIMEDOUT || ret == -EINVAL ||
+				(ret != -ENODEV && ret != -ESHUTDOWN &&
+				 ret != -EPERM && ret != -ENOENT &&
+				 ret != -ENOEXEC && ret != -EMSGSIZE &&
+				 ret != -ENOMEM && ret != -EAGAIN &&
+				 atomic_inc_return(&rtwusb->tx_io_err[cb->ep]) >=
+				 RTW_USB_MAX_TX_IO_ERR);
+
+			if (need_recovery)
+				rtw_usb_schedule_tx_recovery(rtwusb, cb->ep);
+		}
+	}
 
 	if (ret || sync)
 		dev_kfree_skb_any(skb);
@@ -681,10 +1185,16 @@ static int rtw_usb_tx_write(struct rtw_dev *rtwdev,
 	u8 *pkt_desc;
 	int ep;
 
+	if (rtw_usb_tx_stopped(rtwusb))
+		return -ENODEV;
+
 	pkt_info->qsel = rtw_usb_tx_queue_mapping_to_qsel(rtwdev, skb);
+	ep = qsel_to_ep(rtwusb, pkt_info->qsel);
+	if (ep < 0)
+		return ep;
+
 	pkt_desc = skb_push(skb, chip->tx_pkt_desc_sz);
 	memset(pkt_desc, 0, chip->tx_pkt_desc_sz);
-	ep = qsel_to_ep(rtwusb, pkt_info->qsel);
 	rtw_tx_fill_tx_desc(rtwdev, pkt_info, skb);
 	rtw_tx_fill_txdesc_checksum(rtwdev, pkt_info, skb->data);
 	tx_data = rtw_usb_get_tx_data(skb);
@@ -700,7 +1210,10 @@ static void rtw_usb_tx_kick_off(struct rtw_dev *rtwdev)
 {
 	struct rtw_usb *rtwusb = rtw_get_usb_priv(rtwdev);
 
-	queue_work(rtwusb->txwq, &rtwusb->tx_work);
+	if (rtw_usb_tx_stopped(rtwusb))
+		return;
+
+	mod_delayed_work(rtwusb->txwq, &rtwusb->tx_work, 0);
 }
 
 static void rtw_usb_rx_handler(struct work_struct *work)
@@ -1148,19 +1661,78 @@ static int rtw_usb_setup(struct rtw_dev *rtwdev)
 static int rtw_usb_start(struct rtw_dev *rtwdev)
 {
 	struct rtw_usb *rtwusb = rtw_get_usb_priv(rtwdev);
+	bool need_tx_recovery = false;
+	unsigned long flags;
 	int i, ret = 0;
 
 	if (test_bit(RTW_USB_FLAG_STOPPED, &rtwusb->flags))
 		return -ENODEV;
 
 	cancel_delayed_work_sync(&rtwusb->rx_recovery_work);
+	cancel_delayed_work_sync(&rtwusb->tx_recovery_work);
+
+	mutex_lock(&rtwusb->tx_ep_mutex);
+	if (test_bit(RTW_USB_FLAG_STOPPED, &rtwusb->flags)) {
+		mutex_unlock(&rtwusb->tx_ep_mutex);
+		return -ENODEV;
+	}
+	spin_lock_irqsave(&rtwusb->tx_recovery_lock, flags);
+	clear_bit(RTW_USB_FLAG_TX_STOPPING, &rtwusb->flags);
+	rtwusb->tx_recovery_armed = false;
+	spin_unlock_irqrestore(&rtwusb->tx_recovery_lock, flags);
+
+	for (i = 0; i < RTW_USB_EP_MAX; i++) {
+		bool halted;
+
+		if (test_bit(RTW_USB_FLAG_STOPPED, &rtwusb->flags)) {
+			mutex_unlock(&rtwusb->tx_ep_mutex);
+			return -ENODEV;
+		}
+
+		spin_lock_irqsave(&rtwusb->tx_recovery_lock, flags);
+		halted = test_bit(i, rtwusb->tx_halt_mask);
+		spin_unlock_irqrestore(&rtwusb->tx_recovery_lock, flags);
+
+		if (halted && rtwusb->out_ep[i]) {
+			ret = rtw_usb_tx_clear_halt_ep_locked(rtwusb, i, false);
+			if (test_bit(RTW_USB_FLAG_STOPPED, &rtwusb->flags)) {
+				mutex_unlock(&rtwusb->tx_ep_mutex);
+				return ret ? ret : -ENODEV;
+			}
+			if (ret) {
+				unsigned long deadline =
+					jiffies +
+					msecs_to_jiffies(RTW_USB_TX_RETRY_DELAY_MS);
+
+				spin_lock_irqsave(&rtwusb->tx_recovery_lock,
+						  flags);
+				rtwusb->tx_retry_at[i] = deadline;
+				spin_unlock_irqrestore(&rtwusb->tx_recovery_lock,
+						       flags);
+				clear_bit_unlock(i, rtwusb->tx_pause_mask);
+				need_tx_recovery = true;
+				ret = 0;
+				continue;
+			}
+		}
+
+		atomic_set(&rtwusb->tx_io_err[i], 0);
+		atomic_set(&rtwusb->tx_halt_cnt[i], 0);
+		spin_lock_irqsave(&rtwusb->tx_recovery_lock, flags);
+		clear_bit(i, rtwusb->tx_halt_mask);
+		spin_unlock_irqrestore(&rtwusb->tx_recovery_lock, flags);
+		clear_bit_unlock(i, rtwusb->tx_pause_mask);
+	}
+	mutex_unlock(&rtwusb->tx_ep_mutex);
+
+	if (need_tx_recovery)
+		rtw_usb_rearm_tx_recovery(rtwusb);
 
 	mutex_lock(&rtwusb->rx_ep_mutex);
 	if (test_bit(RTW_USB_FLAG_STOPPED, &rtwusb->flags)) {
 		ret = -ENODEV;
 		goto out_unlock;
 	}
-
 	atomic_set(&rtwusb->rx_io_err, 0);
 	atomic_set(&rtwusb->rx_proto_err, 0);
 
@@ -1195,6 +1767,93 @@ out_unlock:
 
 static void rtw_usb_stop(struct rtw_dev *rtwdev)
 {
+	struct rtw_usb *rtwusb = rtw_get_usb_priv(rtwdev);
+	unsigned long flags;
+	int i, ret;
+
+	spin_lock_irqsave(&rtwusb->tx_recovery_lock, flags);
+	set_bit(RTW_USB_FLAG_TX_STOPPING, &rtwusb->flags);
+	spin_unlock_irqrestore(&rtwusb->tx_recovery_lock, flags);
+
+	if (!test_bit(RTW_USB_FLAG_STOPPED, &rtwusb->flags)) {
+		mutex_lock(&rtwusb->tx_ep_mutex);
+		if (!test_bit(RTW_USB_FLAG_STOPPED, &rtwusb->flags)) {
+			for (i = 0; i < RTW_USB_EP_MAX; i++)
+				set_bit(i, rtwusb->tx_pause_mask);
+			/* Order pause bits before flushing TX work */
+			smp_mb__after_atomic();
+
+			flush_work(&rtwdev->tx_work);
+			spin_lock_bh(&rtwdev->txq_lock);
+			spin_unlock_bh(&rtwdev->txq_lock);
+			flush_delayed_work(&rtwusb->tx_work);
+
+			for (i = 0; i < RTW_USB_EP_MAX; i++) {
+				usb_poison_anchored_urbs(&rtwusb->tx_anchor[i]);
+				rtw_usb_tx_purge_queue(rtwdev,
+						       &rtwusb->tx_queue[i]);
+				if (!test_bit(RTW_USB_FLAG_STOPPED,
+					      &rtwusb->flags))
+					usb_unpoison_anchored_urbs(&rtwusb->tx_anchor[i]);
+				clear_bit_unlock(i, rtwusb->tx_pause_mask);
+			}
+			/* Ensure tx_work observes cleared pause bits */
+			smp_mb__after_atomic();
+		}
+		mutex_unlock(&rtwusb->tx_ep_mutex);
+
+		if (!test_bit(RTW_USB_FLAG_STOPPED, &rtwusb->flags))
+			usb_wait_anchor_empty_timeout(&rtwusb->ctrl_tx_anchor,
+						      200);
+	}
+
+	cancel_delayed_work_sync(&rtwusb->tx_recovery_work);
+
+	mutex_lock(&rtwusb->tx_ep_mutex);
+	spin_lock_irqsave(&rtwusb->tx_recovery_lock, flags);
+	rtwusb->tx_recovery_armed = false;
+	spin_unlock_irqrestore(&rtwusb->tx_recovery_lock, flags);
+
+	if (!test_bit(RTW_USB_FLAG_STOPPED, &rtwusb->flags) &&
+	    !usb_anchor_empty(&rtwusb->ctrl_tx_anchor)) {
+		usb_poison_anchored_urbs(&rtwusb->ctrl_tx_anchor);
+		if (!test_bit(RTW_USB_FLAG_STOPPED, &rtwusb->flags))
+			usb_unpoison_anchored_urbs(&rtwusb->ctrl_tx_anchor);
+	}
+
+	for (i = 0; i < RTW_USB_EP_MAX; i++) {
+		bool halted;
+
+		if (test_bit(RTW_USB_FLAG_STOPPED, &rtwusb->flags))
+			break;
+
+		spin_lock_irqsave(&rtwusb->tx_recovery_lock, flags);
+		halted = test_bit(i, rtwusb->tx_halt_mask);
+		spin_unlock_irqrestore(&rtwusb->tx_recovery_lock, flags);
+
+		if (halted && rtwusb->out_ep[i]) {
+			ret = rtw_usb_tx_clear_halt_ep_locked(rtwusb, i, false);
+			if (test_bit(RTW_USB_FLAG_STOPPED, &rtwusb->flags))
+				break;
+
+			if (!ret) {
+				atomic_set(&rtwusb->tx_io_err[i], 0);
+				atomic_set(&rtwusb->tx_halt_cnt[i], 0);
+				spin_lock_irqsave(&rtwusb->tx_recovery_lock,
+						  flags);
+				clear_bit(i, rtwusb->tx_halt_mask);
+				spin_unlock_irqrestore(&rtwusb->tx_recovery_lock,
+						       flags);
+			}
+		} else if (!usb_anchor_empty(&rtwusb->tx_anchor[i])) {
+			usb_poison_anchored_urbs(&rtwusb->tx_anchor[i]);
+			if (!test_bit(RTW_USB_FLAG_STOPPED, &rtwusb->flags))
+				usb_unpoison_anchored_urbs(&rtwusb->tx_anchor[i]);
+		}
+	}
+	mutex_unlock(&rtwusb->tx_ep_mutex);
+
+	cancel_delayed_work_sync(&rtwusb->tx_recovery_work);
 }
 
 static void rtw_usb_deep_ps(struct rtw_dev *rtwdev, bool enter)
@@ -1398,20 +2057,51 @@ static int rtw_usb_init_tx(struct rtw_dev *rtwdev)
 		return -ENOMEM;
 	}
 
-	for (i = 0; i < ARRAY_SIZE(rtwusb->tx_queue); i++)
-		skb_queue_head_init(&rtwusb->tx_queue[i]);
+	mutex_init(&rtwusb->tx_ep_mutex);
+	spin_lock_init(&rtwusb->tx_recovery_lock);
+	init_usb_anchor(&rtwusb->ctrl_tx_anchor);
 
-	INIT_WORK(&rtwusb->tx_work, rtw_usb_tx_handler);
+	for (i = 0; i < ARRAY_SIZE(rtwusb->tx_queue); i++) {
+		skb_queue_head_init(&rtwusb->tx_queue[i]);
+		init_usb_anchor(&rtwusb->tx_anchor[i]);
+		atomic_set(&rtwusb->tx_io_err[i], 0);
+		atomic_set(&rtwusb->tx_halt_cnt[i], 0);
+		atomic_set(&rtwusb->tx_inflight[i], 0);
+	}
+
+	INIT_DELAYED_WORK(&rtwusb->tx_work, rtw_usb_tx_handler);
+	INIT_DELAYED_WORK(&rtwusb->tx_recovery_work, rtw_usb_tx_recovery_work);
+	set_bit(RTW_USB_FLAG_TX_STOPPING, &rtwusb->flags);
 
 	return 0;
+}
+
+static void rtw_usb_cancel_tx_bufs(struct rtw_usb *rtwusb)
+{
+	int i;
+
+	mutex_lock(&rtwusb->tx_ep_mutex);
+	for (i = 0; i < RTW_USB_EP_MAX; i++)
+		usb_poison_anchored_urbs(&rtwusb->tx_anchor[i]);
+	usb_poison_anchored_urbs(&rtwusb->ctrl_tx_anchor);
+	mutex_unlock(&rtwusb->tx_ep_mutex);
 }
 
 static void rtw_usb_deinit_tx(struct rtw_dev *rtwdev)
 {
 	struct rtw_usb *rtwusb = rtw_get_usb_priv(rtwdev);
 
+	set_bit(RTW_USB_FLAG_STOPPED, &rtwusb->flags);
+	/* Ensure TX paths observe STOPPED before canceling work */
+	smp_mb__after_atomic();
+	cancel_work_sync(&rtwdev->tx_work);
+	cancel_delayed_work_sync(&rtwusb->tx_recovery_work);
+	cancel_delayed_work_sync(&rtwusb->tx_work);
+	rtw_usb_cancel_tx_bufs(rtwusb);
+	cancel_delayed_work_sync(&rtwusb->tx_recovery_work);
 	destroy_workqueue(rtwusb->txwq);
 	rtw_usb_tx_queue_purge(rtwusb);
+	mutex_destroy(&rtwusb->tx_ep_mutex);
 }
 
 static int rtw_usb_intf_init(struct rtw_dev *rtwdev,
@@ -1743,13 +2433,18 @@ void rtw_usb_disconnect(struct usb_interface *intf)
 	rtwusb = rtw_get_usb_priv(rtwdev);
 
 	set_bit(RTW_USB_FLAG_STOPPED, &rtwusb->flags);
-	/* Ensure concurrent RX paths observe STOPPED before canceling */
+	/* Ensure concurrent TX/RX paths observe STOPPED before canceling */
 	smp_mb__after_atomic();
 	rtw_usb_cancel_rx_bufs(rtwusb);
 	cancel_delayed_work_sync(&rtwusb->rx_recovery_work);
 	cancel_work_sync(&rtwusb->rx_work);
+	cancel_delayed_work_sync(&rtwusb->tx_recovery_work);
+	cancel_delayed_work_sync(&rtwusb->tx_work);
+	rtw_usb_cancel_tx_bufs(rtwusb);
+	cancel_delayed_work_sync(&rtwusb->tx_recovery_work);
 
 	rtw_unregister_hw(rtwdev, hw);
+	cancel_work_sync(&rtwdev->tx_work);
 	rtw_usb_deinit_tx(rtwdev);
 	rtw_usb_deinit_rx(rtwdev);
 

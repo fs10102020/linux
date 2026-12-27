@@ -44,6 +44,10 @@
 #define RTW_USB_RX_RETRY_DELAY_MS	10
 #define RTW_USB_RX_RETRY_MAX_DELAY_MS	320
 #define RTW_USB_RX_RETRY_CAP_DELAY_MS	2000
+#define RTW_USB_MAX_TX_IO_ERR		3
+#define RTW_USB_MAX_TX_HALT_RETRIES	8
+#define RTW_USB_TX_RETRY_DELAY_MS	10
+#define RTW_USB_TX_RETRY_MAX_DELAY_MS	320
 
 #define RTW_USB_EP_MAX			4
 
@@ -58,6 +62,7 @@ static inline struct rtw_usb *rtw_get_usb_priv(struct rtw_dev *rtwdev)
 
 enum rtw_usb_flags {
 	RTW_USB_FLAG_STOPPED,
+	RTW_USB_FLAG_TX_STOPPING,
 	RTW_USB_FLAG_RX_CLEAR_HALT,
 	RTW_USB_FLAG_RX_ERR_WAVE,
 	RTW_USB_FLAG_RX_PROTO_WAVE,
@@ -92,7 +97,22 @@ struct rtw_usb {
 	struct workqueue_struct *txwq, *rxwq;
 
 	struct sk_buff_head tx_queue[RTW_USB_EP_MAX];
-	struct work_struct tx_work;
+	struct usb_anchor tx_anchor[RTW_USB_EP_MAX];
+	struct usb_anchor ctrl_tx_anchor;
+	struct delayed_work tx_work;
+	struct delayed_work tx_recovery_work;
+	/* serializes tx_anchor poison/unpoison across recovery, flush, disconnect */
+	struct mutex tx_ep_mutex;
+	/* protects tx_halt_mask, tx_retry_at, tx_recovery_armed, tx_recovery_at */
+	spinlock_t tx_recovery_lock;
+	DECLARE_BITMAP(tx_halt_mask, RTW_USB_EP_MAX);
+	DECLARE_BITMAP(tx_pause_mask, RTW_USB_EP_MAX);
+	unsigned long tx_retry_at[RTW_USB_EP_MAX];
+	unsigned long tx_recovery_at;
+	bool tx_recovery_armed;
+	atomic_t tx_io_err[RTW_USB_EP_MAX];
+	atomic_t tx_halt_cnt[RTW_USB_EP_MAX];
+	atomic_t tx_inflight[RTW_USB_EP_MAX];
 
 	struct rx_usb_ctrl_block rx_cb[RTW_USB_RXCB_NUM];
 	struct usb_anchor rx_anchor;
