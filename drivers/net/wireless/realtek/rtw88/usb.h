@@ -37,8 +37,13 @@
 #define RTW_USB_RXAGG_SIZE		6
 #define RTW_USB_RXAGG_TIMEOUT		10
 
-#define RTW_USB_RXCB_NUM		4
-#define RTW_USB_RX_SKB_NUM		8
+#define RTW_USB_RXCB_NUM		8
+#define RTW_USB_RX_SKB_NUM		16
+#define RTW_USB_MAX_RX_IO_ERR		16
+#define RTW_USB_RX_PROTO_HALT_TH	2
+#define RTW_USB_RX_RETRY_DELAY_MS	10
+#define RTW_USB_RX_RETRY_MAX_DELAY_MS	320
+#define RTW_USB_RX_RETRY_CAP_DELAY_MS	2000
 
 #define RTW_USB_EP_MAX			4
 
@@ -51,10 +56,18 @@ static inline struct rtw_usb *rtw_get_usb_priv(struct rtw_dev *rtwdev)
 	return (struct rtw_usb *)rtwdev->priv;
 }
 
+enum rtw_usb_flags {
+	RTW_USB_FLAG_STOPPED,
+	RTW_USB_FLAG_RX_CLEAR_HALT,
+	RTW_USB_FLAG_RX_ERR_WAVE,
+	RTW_USB_FLAG_RX_PROTO_WAVE,
+};
+
 struct rx_usb_ctrl_block {
 	struct rtw_dev *rtwdev;
 	struct urb *rx_urb;
 	struct sk_buff *rx_skb;
+	u8 idx;
 };
 
 struct rtw_usb_tx_data {
@@ -82,10 +95,18 @@ struct rtw_usb {
 	struct work_struct tx_work;
 
 	struct rx_usb_ctrl_block rx_cb[RTW_USB_RXCB_NUM];
+	struct usb_anchor rx_anchor;
+	/* serializes rx_anchor poison/unpoison across recovery and disconnect */
+	struct mutex rx_ep_mutex;
 	struct sk_buff_head rx_queue;
 	struct sk_buff_head rx_free_queue;
 	struct work_struct rx_work;
-	struct work_struct rx_urb_work;
+	struct delayed_work rx_recovery_work;
+	DECLARE_BITMAP(rx_active_mask, RTW_USB_RXCB_NUM);
+	DECLARE_BITMAP(rx_retry_mask, RTW_USB_RXCB_NUM);
+	atomic_t rx_io_err;
+	atomic_t rx_proto_err;
+	unsigned long flags;
 };
 
 static inline struct rtw_usb_tx_data *rtw_usb_get_tx_data(struct sk_buff *skb)
