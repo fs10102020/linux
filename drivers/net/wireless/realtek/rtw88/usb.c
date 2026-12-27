@@ -1134,7 +1134,14 @@ err:
 
 static int rtw_usb_setup(struct rtw_dev *rtwdev)
 {
-	/* empty function for rtw_hci_ops */
+	struct rtw_usb *rtwusb = rtw_get_usb_priv(rtwdev);
+
+	if ((rtwdev->chip->id == RTW_CHIP_TYPE_8822B ||
+	     rtwdev->chip->id == RTW_CHIP_TYPE_8822C) &&
+	    rtwusb->udev->speed == USB_SPEED_SUPER)
+		rtw_write8_set(rtwdev, REG_USB_DMA_AGG_TO,
+			       BIT_USB_DMA_AGG_TO_U3);
+
 	return 0;
 }
 
