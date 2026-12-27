@@ -49,6 +49,9 @@
 #define RTW_USB_TX_RETRY_DELAY_MS	10
 #define RTW_USB_TX_RETRY_MAX_DELAY_MS	320
 #define RTW_USB_FLUSH_TIMEOUT_MS	200
+#define RTW_USB_TX_QUEUE_HIWATER	128
+#define RTW_USB_TX_QUEUE_LOWATER	64
+#define RTW_USB_TX_NON_AC_QUEUE_MAX	256
 
 #define RTW_USB_EP_MAX			4
 
@@ -113,10 +116,13 @@ struct rtw_usb {
 	bool tx_recovery_armed;
 	atomic_t tx_io_err[RTW_USB_EP_MAX];
 	atomic_t tx_halt_cnt[RTW_USB_EP_MAX];
+	/* in-flight TX frames (not URBs) per endpoint */
 	atomic_t tx_inflight[RTW_USB_EP_MAX];
 	/* protected by tx_queue[ep].lock */
 	u32 tx_drop_queues[RTW_USB_EP_MAX];
 	bool tx_drop_all[RTW_USB_EP_MAX];
+	u32 tx_ep_wake_gen[RTW_USB_EP_MAX];
+	bool tx_ep_stopped[RTW_USB_EP_MAX];
 
 	struct rx_usb_ctrl_block rx_cb[RTW_USB_RXCB_NUM];
 	struct usb_anchor rx_anchor;
