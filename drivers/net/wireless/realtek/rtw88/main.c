@@ -190,6 +190,16 @@ static void rtw_dynamic_csi_rate(struct rtw_dev *rtwdev, struct rtw_vif *rtwvif)
 		bf_info->cur_csi_rpt_rate = new_csi_rate_idx;
 }
 
+static void rtw_vif_assoc_sta_iter(void *data, u8 *mac,
+				   struct ieee80211_vif *vif)
+{
+	struct rtw_watch_dog_iter_data *iter_data = data;
+	struct rtw_vif *rtwvif = (struct rtw_vif *)vif->drv_priv;
+
+	if (vif->type == NL80211_IFTYPE_STATION && vif->cfg.assoc)
+		iter_data->rtwvif = rtwvif;
+}
+
 static void rtw_vif_watch_dog_iter(void *data, struct ieee80211_vif *vif)
 {
 	struct rtw_watch_dog_iter_data *iter_data = data;
@@ -213,10 +223,19 @@ static void rtw_sw_beacon_loss_check(struct rtw_dev *rtwdev,
 	int watchdog_delay = 2000000 / 1024; /* TU */
 	int beacon_int, expected_beacons;
 
-	if (rtw_fw_feature_check(&rtwdev->fw, FW_FEATURE_BCN_FILTER) || !rtwvif)
+	if (!rtwvif) {
+		rtwdev->beacon_loss = false;
+		return;
+	}
+
+	if (rtw_fw_feature_check(&rtwdev->fw, FW_FEATURE_BCN_FILTER))
 		return;
 
 	beacon_int = rtwvif_to_vif(rtwvif)->bss_conf.beacon_int;
+	if (!beacon_int) {
+		rtwdev->beacon_loss = false;
+		return;
+	}
 	expected_beacons = DIV_ROUND_UP(watchdog_delay, beacon_int);
 
 	rtwdev->beacon_loss = received_beacons < expected_beacons / 2;
@@ -281,18 +300,19 @@ static void rtw_watch_dog_work(struct work_struct *work)
 	rtw_coex_query_bt_hid_list(rtwdev);
 	rtw_coex_active_query_bt_info(rtwdev);
 
+	data.rtwdev = rtwdev;
+	rtw_iterate_vifs_atomic(rtwdev, rtw_vif_assoc_sta_iter, &data);
+	rtw_sw_beacon_loss_check(rtwdev, data.rtwvif, received_beacons);
+
 	rtw_phy_dynamic_mechanism(rtwdev);
 
 	rtw_hci_dynamic_rx_agg(rtwdev,
 			       tx_unicast_mbps >= 1 || rx_unicast_mbps >= 1);
 
-	data.rtwdev = rtwdev;
 	/* rtw_iterate_vifs internally uses an atomic iterator which is needed
 	 * to avoid taking local->iflist_mtx mutex
 	 */
 	rtw_iterate_vifs(rtwdev, rtw_vif_watch_dog_iter, &data);
-
-	rtw_sw_beacon_loss_check(rtwdev, data.rtwvif, received_beacons);
 
 	/* fw supports only one station associated to enter lps, if there are
 	 * more than two stations associated to the AP, then we can not enter

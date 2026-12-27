@@ -473,7 +473,7 @@ static void rtw_phy_dig_get_boundary(struct rtw_dev *rtwdev,
 	}
 
 	/* DIG MAX should be bounded by minimum RSSI with offset +15 */
-	dig_max = min_t(u8, dig_max, min_rssi + DIG_RSSI_GAIN_OFFSET);
+	dig_max = min_t(u16, dig_max, (u16)min_rssi + DIG_RSSI_GAIN_OFFSET);
 
 	*lower = clamp_t(u8, min_rssi, dig_min, dig_mid);
 	*upper = clamp_t(u8, *lower + DIG_RSSI_GAIN_OFFSET, dig_min, dig_max);
@@ -538,7 +538,8 @@ static void rtw_phy_dig(struct rtw_dev *rtwdev)
 	struct rtw_dm_info *dm_info = &rtwdev->dm_info;
 	u8 upper_bound, lower_bound;
 	u8 pre_igi, cur_igi;
-	u16 fa_th[3], fa_cnt;
+	u32 fa_cnt;
+	u16 fa_th[3];
 	u8 level;
 	u8 step[3];
 	bool linked;
@@ -546,10 +547,12 @@ static void rtw_phy_dig(struct rtw_dev *rtwdev)
 	if (test_bit(RTW_FLAG_DIG_DISABLE, rtwdev->flags))
 		return;
 
-	if (rtw_phy_dig_check_damping(dm_info))
-		return;
-
 	linked = !!rtwdev->sta_cnt;
+
+	if (rtwdev->beacon_loss && linked)
+		dm_info->damping = false;
+	else if (rtw_phy_dig_check_damping(dm_info))
+		return;
 
 	fa_cnt = dm_info->total_fa_cnt;
 	pre_igi = dm_info->igi_history[0];
@@ -578,17 +581,39 @@ static void rtw_phy_dig(struct rtw_dev *rtwdev)
 				 linked);
 	cur_igi = clamp_t(u8, cur_igi, lower_bound, upper_bound);
 
+	/* Mitigate beacon loss and connectivity issues when high IGI
+	 * desensitizes beacon reception. Preserve RTL8812A's 1-tick low-FA
+	 * reset across all regdomains; for all other cases clamp down to
+	 * lower_bound, holding lower_bound when EDCCA adaptivity is active so
+	 * l2h is not dragged to dig_min, and stepping down to chip->dig_min
+	 * otherwise.
+	 */
+	if (rtwdev->beacon_loss && linked) {
+		bool adaptivity =
+			dm_info->edcca_mode == RTW_EDCCA_ADAPTIVITY &&
+			(rtwdev->chip->ops->adaptivity ||
+			 rtw_fw_feature_check(&rtwdev->fw,
+					      FW_FEATURE_ADAPTIVITY));
+		u8 dig_min = rtwdev->chip->dig_min;
+
+		if (rtwdev->chip->id == RTW_CHIP_TYPE_8812A &&
+		    fa_cnt < DIG_PERF_FA_TH_EXTRA_HIGH) {
+			cur_igi = DIG_CVRG_MIN;
+		} else if (pre_igi > lower_bound) {
+			cur_igi = lower_bound;
+		} else if (adaptivity) {
+			cur_igi = lower_bound;
+		} else if (pre_igi > dig_min + 2) {
+			cur_igi = pre_igi - 2;
+		} else {
+			cur_igi = dig_min;
+		}
+	}
+
 	/* record current igi value and false alarm statistics for further
 	 * damping checks, and record the trend of igi values
 	 */
-	rtw_phy_dig_recorder(dm_info, cur_igi, fa_cnt);
-
-	/* Mitigate beacon loss and connectivity issues, mainly (only?)
-	 * in the 5 GHz band
-	 */
-	if (rtwdev->chip->id == RTW_CHIP_TYPE_8812A && rtwdev->beacon_loss &&
-	    linked && dm_info->total_fa_cnt < DIG_PERF_FA_TH_EXTRA_HIGH)
-		cur_igi = DIG_CVRG_MIN;
+	rtw_phy_dig_recorder(dm_info, cur_igi, min_t(u32, fa_cnt, U16_MAX));
 
 	if (cur_igi != pre_igi)
 		rtw_phy_dig_write(rtwdev, cur_igi);
