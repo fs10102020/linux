@@ -131,6 +131,7 @@ struct rtw_usb {
 	atomic_t rx_io_err;
 	atomic_t rx_proto_err;
 	unsigned long flags;
+	bool lpm_disabled;
 };
 
 static inline struct rtw_usb_tx_data *rtw_usb_get_tx_data(struct sk_buff *skb)

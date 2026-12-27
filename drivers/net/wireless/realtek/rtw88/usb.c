@@ -2675,10 +2675,19 @@ int rtw_usb_probe(struct usb_interface *intf, const struct rtw_chip_info *info)
 		goto err_destroy_txwq;
 	}
 
+	if (rtwdev->chip->id == RTW_CHIP_TYPE_8822B &&
+	    rtwusb->udev->speed >= USB_SPEED_SUPER &&
+	    rtwusb->udev->lpm_capable) {
+		if (!usb_unlocked_disable_lpm(rtwusb->udev))
+			rtwusb->lpm_disabled = true;
+		else
+			rtw_warn(rtwdev, "failed to disable USB 3.0 LPM\n");
+	}
+
 	ret = rtw_chip_info_setup(rtwdev);
 	if (ret) {
 		rtw_err(rtwdev, "failed to setup chip information\n");
-		goto err_destroy_rxwq;
+		goto err_enable_lpm;
 	}
 
 	rtw_usb_phy_cfg(rtwdev, USB_SPEED_HIGH);
@@ -2689,20 +2698,25 @@ int rtw_usb_probe(struct usb_interface *intf, const struct rtw_chip_info *info)
 		/* Not a fail, but we do need to skip rtw_register_hw. */
 		rtw_dbg(rtwdev, RTW_DBG_USB, "switching to USB 3 mode\n");
 		ret = 0;
-		goto err_destroy_rxwq;
+		goto err_enable_lpm;
 	}
 
 	ret = rtw_register_hw(rtwdev, rtwdev->hw);
 	if (ret) {
 		rtw_err(rtwdev, "failed to register hw\n");
-		goto err_destroy_rxwq;
+		goto err_enable_lpm;
 	}
 
 	rtw_usb_setup_rx(rtwdev);
 
 	return 0;
 
-err_destroy_rxwq:
+err_enable_lpm:
+	if (rtwusb->lpm_disabled) {
+		usb_unlocked_enable_lpm(rtwusb->udev);
+		rtwusb->lpm_disabled = false;
+	}
+
 	rtw_usb_deinit_rx(rtwdev);
 
 err_destroy_txwq:
@@ -2751,6 +2765,11 @@ void rtw_usb_disconnect(struct usb_interface *intf)
 	cancel_work_sync(&rtwdev->tx_work);
 	rtw_usb_deinit_tx(rtwdev);
 	rtw_usb_deinit_rx(rtwdev);
+
+	if (rtwusb->lpm_disabled) {
+		usb_unlocked_enable_lpm(rtwusb->udev);
+		rtwusb->lpm_disabled = false;
+	}
 
 	if (rtwusb->udev->state != USB_STATE_NOTATTACHED)
 		usb_reset_device(rtwusb->udev);
